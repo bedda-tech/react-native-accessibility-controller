@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.provider.Settings
 import android.util.Base64
+import android.util.Log
 import androidx.annotation.RequiresApi
 import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.Arguments
@@ -42,6 +43,8 @@ import java.util.concurrent.atomic.AtomicReference
  * Implements [ActivityEventListener] for MediaProjection permission results.
  * Maintains full backward compatibility with the legacy bridge.
  */
+private const val TAG = "AccessibilityController"
+
 @ReactModule(name = AccessibilityControllerModule.NAME)
 class AccessibilityControllerModule(
     reactContext: ReactApplicationContext
@@ -212,21 +215,28 @@ class AccessibilityControllerModule(
             promise.reject("ERR_SCREENSHOT_NULL", "Screenshot callback received null")
             return
         }
+        // Each step is named so the rejection says which one failed (ERR_SCREENSHOT_ENCODE alone hid the cause).
+        var step = "read-bitmap"
         try {
             val hwBitmap: Bitmap = runCatching {
-                screenshotObj.javaClass.getMethod("getHardwareBitmap").invoke(screenshotObj) as Bitmap
-            }.getOrElse {
-                screenshotObj.javaClass.getMethod("getBitmap").invoke(screenshotObj) as Bitmap
-            }
+                screenshotObj.javaClass.getMethod("getHardwareBitmap").invoke(screenshotObj) as? Bitmap
+            }.getOrNull() ?: runCatching {
+                screenshotObj.javaClass.getMethod("getBitmap").invoke(screenshotObj) as? Bitmap
+            }.getOrNull() ?: throw IllegalStateException("ScreenshotResult has no bitmap")
 
-            val swBitmap = if (hwBitmap.config == Bitmap.Config.HARDWARE) {
+            step = "copy-hardware"
+            val swBitmap: Bitmap = if (hwBitmap.config == Bitmap.Config.HARDWARE) {
                 hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: throw IllegalStateException("Bitmap.copy(ARGB_8888) returned null for a HARDWARE bitmap")
             } else {
                 hwBitmap
             }
 
+            step = "compress-png"
             val baos = ByteArrayOutputStream()
-            swBitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
+            if (!swBitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)) {
+                throw IllegalStateException("Bitmap.compress(PNG) returned false")
+            }
             val base64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
 
             if (swBitmap !== hwBitmap) swBitmap.recycle()
@@ -234,7 +244,12 @@ class AccessibilityControllerModule(
 
             promise.resolve(base64)
         } catch (e: Exception) {
-            promise.reject("ERR_SCREENSHOT_ENCODE", "Failed to encode screenshot", e)
+            Log.w(TAG, "takeScreenshot failed at step '$step': ${e.javaClass.name}: ${e.message}", e)
+            promise.reject(
+                "ERR_SCREENSHOT_ENCODE",
+                "Failed to encode screenshot at $step: ${e.javaClass.simpleName}: ${e.message}",
+                e
+            )
         }
     }
 
